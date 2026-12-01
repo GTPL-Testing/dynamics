@@ -114,10 +114,16 @@ fn run_flight(sim: &mut Simulation, link: &mut GroundLink) -> Pacer {
                 // Landed is a live FSM phase (navigation keeps running, controls are zeroed)
                 sim.fsm.step(&sim.sensor_data());
             }
-            sim.rocket.step(Vector4::zeros(), Vector3::zeros(), Vector3::zeros(), sim.dt);
+            if let Err(error) = sim.rocket.step(Vector4::zeros(), Vector3::zeros(), Vector3::zeros(), sim.dt) {
+                eprintln!("Simulation stopped: invalid mass properties: {error}");
+                return pacer;
+            }
             sim.current_time += sim.dt;
         } else {
-            sim.step();
+            if let Err(error) = sim.try_step() {
+                eprintln!("Simulation stopped: invalid mass properties: {error}");
+                return pacer;
+            }
             // Hold-down clamps release once the engine carries the vehicle (thrust > weight);
             // the FSM ramps thrust up from zero over the first fraction of a second of Ascent.
             if phase == FlightPhase::Ascent && sim.rocket.thrust_vector.z > sim.rocket.get_mass() * 9.81 {

@@ -571,7 +571,7 @@ impl TVC {
     // engine is 11 kg with fuel, awaiting empty mass data
     // Returns the reaction torque applied to the rocket body
     // only the first two elements of command are used, the third is thrust
-    pub fn update(&mut self, command: Vector3<f64>, tvc_lever_arm: Vector3<f64>, percent_fuel_grain_mass: f64, thermo_fluid_solver: &mut ThermoFluidSolver, thrust_realized: f64, dt: f64, system_time: f64) -> TVCEffect {
+    pub fn update(&mut self, command: Vector3<f64>, gimbal_rotation: UnitQuaternion<f64>, tvc_lever_arm: Vector3<f64>, percent_fuel_grain_mass: f64, thermo_fluid_solver: &mut ThermoFluidSolver, thrust_realized: f64, dt: f64, system_time: f64) -> TVCEffect {
         let mtv_effect = self.mtv.update(command[2], thermo_fluid_solver, dt, system_time);
 
         let engine_inertia = self.min_fuel_inertia + (self.max_fuel_inertia - self.min_fuel_inertia) * percent_fuel_grain_mass;
@@ -580,26 +580,10 @@ impl TVC {
 
         // TODO: translate gimbal angle commands to actuator target positions and update ang vels and ang accel
         let target_pos = self.get_target_position(command);
-        let x_angle = command[0];
-        let y_angle = command[1];
-
         self.x_actuator.update(target_pos.x_position, x_load, dt, system_time);
         self.y_actuator.update(target_pos.y_position, y_load, dt, system_time);
 
         let reaction_torque = self.ang_accel * engine_inertia * -1.0;
-        
-        // command[0] = theta (MPC thinks this creates X thrust)
-        // To create X thrust, the nozzle must swing along the X axis.
-        // To swing along the X axis, we must rotate AROUND the Y axis!
-        let y_rot = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), x_angle);
-
-        // command[1] = phi (MPC thinks this creates Y thrust)
-        // To create Y thrust, we must rotate AROUND the X axis!
-        // (Note: We use -command[1] because right-hand rule around X positive swings the nozzle -Y)
-        let x_rot = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), -y_angle);
-
-        // Combine them (Order matters! Match your physical gimbal design)
-        let gimbal_rotation = y_rot * x_rot;
 
         let thrust_vector = gimbal_rotation.transform_vector(&Vector3::new(0.0, 0.0, thrust_realized));
         let thrust_torque = tvc_lever_arm.cross(&thrust_vector);
@@ -610,6 +594,13 @@ impl TVC {
             thrust: thrust_vector,
             torque: self.tvc_torque.clone(),
         };
+    }
+
+    /// Body-frame orientation the plant applies to both the engine and its thrust.
+    pub fn gimbal_rotation(command: Vector3<f64>) -> UnitQuaternion<f64> {
+        let y_rotation = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), command.x);
+        let x_rotation = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), -command.y);
+        y_rotation * x_rotation
     }
 
     pub fn get_target_position(&self, command: Vector3<f64>) -> ActuatorPositions {

@@ -1,4 +1,5 @@
 pub mod rocket_dynamics;
+pub mod mass_properties;
 pub mod device_sim;
 pub mod algorithms;
 pub mod sloshing_sim;
@@ -73,7 +74,7 @@ pub fn export_imu_to_csv(
     Ok(())
 }
 
-fn main() {
+fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // let mut sim = Simulation::default();
     // sim.debug = true;
     // // sim.rocket.position = Vector3::new(0.0, 0.0, 49.0);
@@ -96,7 +97,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--ground-station") {
         ground_station::run(ground_station::Options::from_args(&args));
-        return;
+        return Ok(());
     }
 
     let mode_tune = false; // Set to true to run the genetic algorithm, false for a standard flight
@@ -119,10 +120,17 @@ fn main() {
 
         sim.init();
 
-        while sim.step() {}
+        let flight_result = loop {
+            match sim.try_step() {
+                Ok(true) => continue,
+                other => break other,
+            }
+        };
 
         sim.finish_sim();
 
-        export_imu_to_csv("flight_data.csv", &sim.rocket.debug_info.times, &sim.rocket.debug_info.imu_readings, &sim.rocket.debug_info.attitudes).unwrap();
+        export_imu_to_csv("flight_data.csv", &sim.rocket.debug_info.times, &sim.rocket.debug_info.imu_readings, &sim.rocket.debug_info.attitudes)?;
+        flight_result?;
     }
+    Ok(())
 }

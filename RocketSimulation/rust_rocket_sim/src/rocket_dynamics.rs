@@ -5,6 +5,7 @@ use crate::sloshing_sim::*;
 use crate::fluid_dynamics::*;
 use crate::wind_sim::*;
 use crate::aero_tables::*;
+use crate::mass_properties::{Assembly, Component, MassProperties, MassPropertiesError, Shape};
 use ndarray::{Array1, Array2, array};
 use std::error::Error;
 use std::fs::File;
@@ -19,33 +20,26 @@ pub struct Rocket {
     pub ang_vel: Vector3<f64>,
     pub ang_accel: Vector3<f64>,
 
-    pub frame_mass: f64,
-    pub nitrogen_tank_empty_mass: f64, // the mass of the empty tank
     pub nitrogen_mass: f64,
     starting_nitrogen_mass: f64,
-    pub nitrogen_tank_offset: Vector3<f64>, // Vector offset from frame CoM to the nitrogen tank CoM
-    pub nitrous_tank_empty_mass: f64, // the mass of the empty tank
+    nitrogen_tank_offset: Vector3<f64>,
     pub pressurizing_nitrogen_mass: f64,
-    starting_pressurizing_nitrogen_mass: f64,
     pub nitrous_mass: f64,
-    starting_nitrous_mass: f64,
-    pub nitrous_tank_offset: Vector3<f64>, // Vector offset from frame CoM to the nitrous tank CoM
-    pub tvc_module_empty_mass: f64, // the mass of the empty tvc module
+    pub nitrous_tank_offset: Vector3<f64>,
     pub fuel_grain_mass: f64,
     starting_fuel_grain_mass: f64,
-    pub frame_com_to_gimbal: Vector3<f64>, // Vector offset from frame CoM to the gimbal point (thrust plate)
-    pub gimbal_to_tvc_com: Vector3<f64>, // Vector offset from gimbal point to the TVC's center of mass
-
-    pub moi: Matrix3<f64>,
-    pub frame_moi: Matrix3<f64>,
-    pub dry_nitrogen_moi: Matrix3<f64>,
-    pub wet_nitrogen_moi: Matrix3<f64>,
+    pub frame_com_to_gimbal: Vector3<f64>,
+    pub gimbal_to_tvc_com: Vector3<f64>,
     pub nitrous_tank_radius: f64,
     pub nitrous_tank_length: f64,
     pub nitrous_level: f64,
-    pub dry_nitrous_moi: Matrix3<f64>,
-    pub dry_tvc_moi: Matrix3<f64>,
-    pub wet_tvc_moi: Matrix3<f64>,
+
+    // Fixed hardware, the moving engine, and the last combined properties.
+    assembly: Assembly,
+    dry_engine: Component,
+    nitrogen_inertia_at_start: Matrix3<f64>,
+    fuel_inertia_at_start: Matrix3<f64>,
+    mass_properties: MassProperties,
 
     pub tvc_range: f64,
     pub tvc: TVC,
@@ -92,6 +86,14 @@ pub struct Rocket {
     system_time: f64,
 
     pub debug_info: RocketDebugInfo,
+}
+
+struct PropellantState {
+    nitrogen_kg: f64,
+    ullage_nitrogen_kg: f64,
+    nitrous_kg: f64,
+    fuel_kg: f64,
+    fill_height_m: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -163,8 +165,32 @@ impl RocketDebugInfo {
     }
 }
 
+fn mass_fraction(mass_kg: f64, initial_mass_kg: f64) -> f64 {
+    if initial_mass_kg > 0.0 {
+        mass_kg / initial_mass_kg
+    } else {
+        0.0
+    }
+}
+
 impl Rocket {
     pub fn new(position: Vector3<f64>, velocity: Vector3<f64>, accel: Vector3<f64>, attitude: UnitQuaternion<f64>, ang_vel: Vector3<f64>, ang_accel: Vector3<f64>, frame_mass: f64, nitrogen_tank_empty_mass: f64, starting_nitrogen_mass: f64, nitrogen_tank_offset: Vector3<f64>, nitrous_tank_empty_mass: f64, starting_pressurizing_nitrogen_mass: f64, starting_nitrous_mass: f64, nitrous_tank_offset: Vector3<f64>, tvc_module_empty_mass: f64, starting_fuel_grain_mass: f64, frame_com_to_gimbal: Vector3<f64>, gimbal_to_tvc_com: Vector3<f64>, frame_moi: Matrix3<f64>, dry_nitrogen_moi: Matrix3<f64>, wet_nitrogen_moi: Matrix3<f64>, nitrous_tank_radius: f64, nitrous_tank_length: f64, nitrous_level: f64, dry_nitrous_moi: Matrix3<f64>, dry_tvc_moi: Matrix3<f64>, wet_tvc_moi: Matrix3<f64>, tvc_range: f64, tvc: TVC, rcs: RCS, fill_mv: Valve, r_mv: Valve, rcs1_mv: Valve, rcs2_mv: Valve, o_iso: Valve, o_vnt: Valve, imu: IMU, gps: GPS, uwb: UWB, m2_pt: PressureTransducer, o_pt: PressureTransducer, oa_pt: PressureTransducer, sloshing_model: SloshModel, thermo_fluid_solver: ThermoFluidSolver, com_to_ground: Vector3<f64>, wind_model: Option<WindModel>, aero_table: Option<AeroTable>, nose_offset: Vector3<f64>) -> Self {
+        let custom = |name, mass_kg, position_m, inertia_kg_m2| {
+            Component::new(name, mass_kg, Shape::Custom { inertia_kg_m2 }, position_m)
+                .expect("valid rocket hardware component")
+        };
+        let frame = custom("frame", frame_mass, Vector3::zeros(), frame_moi);
+        let mut assembly = Assembly::new(frame).expect("frame at the assembly origin");
+        assembly.add_component(custom(
+            "nitrogen tank shell", nitrogen_tank_empty_mass, nitrogen_tank_offset, dry_nitrogen_moi,
+        )).expect("valid nitrogen tank shell mass");
+        assembly.add_component(custom(
+            "nitrous tank shell", nitrous_tank_empty_mass, nitrous_tank_offset, dry_nitrous_moi,
+        )).expect("valid nitrous tank shell mass");
+        let dry_engine = custom(
+            "engine hardware", tvc_module_empty_mass, frame_com_to_gimbal + gimbal_to_tvc_com, dry_tvc_moi,
+        );
+
         let mut rocket = Self {
             position,
             velocity,
@@ -172,32 +198,28 @@ impl Rocket {
             attitude,
             ang_vel,
             ang_accel,
-            frame_mass,
-            nitrogen_tank_empty_mass,
             nitrogen_mass: starting_nitrogen_mass,
             starting_nitrogen_mass,
             nitrogen_tank_offset,
-            nitrous_tank_empty_mass,
             pressurizing_nitrogen_mass: starting_pressurizing_nitrogen_mass,
-            starting_pressurizing_nitrogen_mass,
             nitrous_mass: starting_nitrous_mass,
-            starting_nitrous_mass,
             nitrous_tank_offset,
-            tvc_module_empty_mass,
             fuel_grain_mass: starting_fuel_grain_mass,
             starting_fuel_grain_mass,
             frame_com_to_gimbal,
             gimbal_to_tvc_com,
-            moi: Matrix3::zeros(),
-            frame_moi,
-            dry_nitrogen_moi,
-            wet_nitrogen_moi,
             nitrous_tank_radius,
             nitrous_tank_length,
             nitrous_level,
-            dry_nitrous_moi,
-            dry_tvc_moi,
-            wet_tvc_moi,
+            assembly,
+            dry_engine,
+            nitrogen_inertia_at_start: wet_nitrogen_moi - dry_nitrogen_moi,
+            fuel_inertia_at_start: wet_tvc_moi - dry_tvc_moi,
+            mass_properties: MassProperties {
+                mass_kg: 0.0,
+                center_of_mass_m: Vector3::zeros(),
+                inertia_kg_m2: Matrix3::zeros(),
+            },
             tvc_range,
             tvc,
             rcs,
@@ -222,45 +244,23 @@ impl Rocket {
             aero_table,
             nose_offset,
             system_time: 0.0,
-            debug_info: RocketDebugInfo {
-                thrust_torque: Vector3::zeros(),
-                total_force: Vector3::zeros(),
-                total_torque: Vector3::zeros(),
-                times: Vec::new(),
-                com_offsets: Vec::new(),
-                mois: Vec::new(),
-                thrusts: Vec::new(),
-                slosh_forces: Vec::new(),
-                nitrous_m_dots: Vec::new(),
-                valve_angles: Vec::new(),
-                chamber_pressures: Vec::new(),
-                of_ratios: Vec::new(),
-                isps: Vec::new(),
-                cstars: Vec::new(),
-                port_ds: Vec::new(),
-                fuel_masses: Vec::new(),
-                nitrous_masses: Vec::new(),
-                nitrogen_n2_tank_masses: Vec::new(),
-                nitrogen_n2o_tank_masses: Vec::new(),
-                wind_vels: Vec::new(),
-                aero_drags: Vec::new(),
-                aero_moments: Vec::new(),
-                attitudes: Vec::new(),
-                imu_readings: Vec::new(),
-                gps_readings: Vec::new(),
-                uwb_readings: Vec::new(),
-                m2_pt_readings: Vec::new(),
-                o_pt_readings: Vec::new(),
-                oa_pt_readings: Vec::new(),
-            },
+            debug_info: RocketDebugInfo::default(),
         };
 
         rocket.imu.update(rocket.accel, rocket.ang_vel, rocket.attitude, rocket.system_time);
         rocket.gps.update(rocket.position, rocket.system_time);
         rocket.uwb.update(rocket.position, rocket.system_time);
 
-        let com_offset = rocket.get_com_offset(Vector3::z());
-        rocket.moi = rocket.get_moi(Vector3::z(), com_offset);
+        rocket.mass_properties = rocket.calculate_mass_properties(
+            UnitQuaternion::identity(),
+            &PropellantState {
+                nitrogen_kg: starting_nitrogen_mass,
+                ullage_nitrogen_kg: starting_pressurizing_nitrogen_mass,
+                nitrous_kg: starting_nitrous_mass,
+                fuel_kg: starting_fuel_grain_mass,
+                fill_height_m: nitrous_level,
+            },
+        ).expect("valid starting rocket mass properties");
 
         rocket
     }
@@ -351,24 +351,14 @@ impl Rocket {
     /// Update state based on applied forces and torques
     /// forces: Force vector in World Frame
     /// torques: Torque vector in Body Frame
-    /// Returns true if the step is successful and false if the simulation has ended (hit the ground)
-    pub fn step(&mut self, control_input: Vector4<f64>, outside_forces: Vector3<f64>, outside_torques: Vector3<f64>, dt: f64) -> bool {        
-        self.debug_info.times.push(self.system_time);
-
-        // Update Sensors
-        self.debug_info.attitudes.push(self.attitude);
-        let imu_reading = self.imu.update(self.accel, self.ang_vel, self.attitude, self.system_time);
-        let gps_reading = self.gps.update(self.position, self.system_time);
-        let uwb_reading = self.uwb.update(self.position, self.system_time);
-        self.debug_info.imu_readings.push(imu_reading);
-        self.debug_info.gps_readings.push(gps_reading);
-        self.debug_info.uwb_readings.push(uwb_reading);
-
-        let com_offset = self.get_com_offset(self.thrust_vector);
-        self.moi = self.get_moi(self.thrust_vector, com_offset);
-        // println!("ROCKET MOI: {:?}", self.moi);
-        // println!("TVC_LEVER_ARM: {:?}", self.frame_com_to_gimbal - com_offset);
-        
+    /// Returns false on ground contact. Invalid mass properties are reported separately.
+    pub fn step(
+        &mut self,
+        control_input: Vector4<f64>,
+        outside_forces: Vector3<f64>,
+        outside_torques: Vector3<f64>,
+        dt: f64,
+    ) -> Result<bool, MassPropertiesError> {
         // Fluid dynamics update — pass valve states to control flow paths
         let thrust_command = control_input[2]; // TODO: make this reflect the current mtv valve state rather than the actual thrust command?
         let n2o_mass = self.nitrous_mass;
@@ -386,17 +376,51 @@ impl Rocket {
             fluid_dynamics_dt,
         );
 
-        self.fuel_grain_mass = fluid_dynamics_output.new_fuel_mass;
-        self.nitrous_mass = fluid_dynamics_output.new_n2o_mass;
-        self.nitrous_level = fluid_dynamics_output.new_n2o_level;
-        self.nitrogen_mass = fluid_dynamics_output.new_n2_mass_storagetanks;
-        self.pressurizing_nitrogen_mass = fluid_dynamics_output.new_n2_mass_runtank;
+        let rcs_command = control_input.w;
+        let rcs_effect = self.rcs.update(
+            self.rcs1_mv.is_open || rcs_command > 0.0,
+            self.rcs2_mv.is_open || rcs_command < 0.0,
+            fluid_dynamics_output.new_n2_mass_storagetanks,
+            dt,
+            self.system_time,
+        );
+        let propellant = PropellantState {
+            nitrogen_kg: rcs_effect.nitrogen_mass,
+            ullage_nitrogen_kg: fluid_dynamics_output.new_n2_mass_runtank,
+            nitrous_kg: fluid_dynamics_output.new_n2o_mass,
+            fuel_kg: fluid_dynamics_output.new_fuel_mass,
+            fill_height_m: fluid_dynamics_output.new_n2o_level,
+        };
+        let tvc_command = Vector3::new(control_input.x, control_input.y, control_input.z);
+        let gimbal_rotation = TVC::gimbal_rotation(tvc_command);
+        let properties = self.calculate_mass_properties(gimbal_rotation, &propellant)?;
+        let inertia = properties.inertia_kg_m2.cholesky().ok_or(
+            MassPropertiesError::InvalidAssembly("flight inertia must be positive definite"),
+        )?;
+
+        self.mass_properties = properties;
+        self.fuel_grain_mass = propellant.fuel_kg;
+        self.nitrous_mass = propellant.nitrous_kg;
+        self.nitrous_level = propellant.fill_height_m;
+        self.nitrogen_mass = propellant.nitrogen_kg;
+        self.pressurizing_nitrogen_mass = propellant.ullage_nitrogen_kg;
         self.nitrous_m_dot = fluid_dynamics_output.mdot_ox;
 
+        // Sample the pre-integration kinematics and record the mass properties used by this tick.
+        self.debug_info.times.push(self.system_time);
+        self.debug_info.attitudes.push(self.attitude);
+        let imu_reading = self.imu.update(self.accel, self.ang_vel, self.attitude, self.system_time);
+        let gps_reading = self.gps.update(self.position, self.system_time);
+        let uwb_reading = self.uwb.update(self.position, self.system_time);
+        self.debug_info.imu_readings.push(imu_reading);
+        self.debug_info.gps_readings.push(gps_reading);
+        self.debug_info.uwb_readings.push(uwb_reading);
+
+        let com_offset = properties.center_of_mass_m;
         self.debug_info.com_offsets.push(com_offset);
-        self.debug_info.mois.push(self.moi);
+        self.debug_info.mois.push(properties.inertia_kg_m2);
         self.debug_info.nitrous_m_dots.push(self.nitrous_m_dot);
-        self.debug_info.valve_angles.push(fluid_dynamics_output.valve_angle); // This is in degrees!
+        self.debug_info.valve_angles.push(fluid_dynamics_output.valve_angle);
         self.debug_info.chamber_pressures.push(fluid_dynamics_output.pc_bar);
         self.debug_info.of_ratios.push(fluid_dynamics_output.of_ratio_realized);
         self.debug_info.isps.push(fluid_dynamics_output.isp_realized);
@@ -415,25 +439,18 @@ impl Rocket {
         self.debug_info.o_pt_readings.push(o_pt_reading);
         self.debug_info.oa_pt_readings.push(oa_pt_reading);
 
-        // Update actuated devices
-        let tvc_effect: TVCEffect = self.tvc.update(Vector3::new(control_input.x, control_input.y, control_input.z), self.frame_com_to_gimbal - com_offset, self.fuel_grain_mass / self.starting_fuel_grain_mass, &mut self.thermo_fluid_solver, fluid_dynamics_output.thrust_realized, dt, self.system_time);
-
-        // TODO: implement throttle controller
-        // TODO: Consider expanding control_input to drive valve commands from GNC algorithms.
-        //       For now, RCS valves are toggled based on the sign of the roll command.
-        let rcs_command = control_input.w; // 4th element is the roll command
-        // Map the scalar roll command to individual valve states:
-        //   positive → rcs1_mv opens (clockwise roll)
-        //   negative → rcs2_mv opens (counter-clockwise roll)
-        //   zero     → both closed
-        let rcs1_open = self.rcs1_mv.is_open || rcs_command > 0.0;
-        let rcs2_open = self.rcs2_mv.is_open || rcs_command < 0.0;
-        let rcs_effect = self.rcs.update(rcs1_open, rcs2_open, self.nitrogen_mass, dt, self.system_time);
-        self.nitrogen_mass = rcs_effect.nitrogen_mass;
-
-
+        let tvc_effect = self.tvc.update(
+            tvc_command,
+            gimbal_rotation,
+            self.frame_com_to_gimbal - com_offset,
+            mass_fraction(self.fuel_grain_mass, self.starting_fuel_grain_mass),
+            &mut self.thermo_fluid_solver,
+            fluid_dynamics_output.thrust_realized,
+            dt,
+            self.system_time,
+        );
         self.system_time += dt;
-        let mass = self.get_mass();
+        let mass = properties.mass_kg;
 
         let slosh_force = self.sloshing_model.step(dt, self.accel, self.attitude, self.nitrous_m_dot);
         // let slosh_force = Vector3::zeros();
@@ -543,8 +560,7 @@ impl Rocket {
         // Torque = I * alpha + omega x (I * omega)
         // alpha = I_inv * (Torque - omega x (I * omega))
         
-        // We calculate I * omega manually since inertia is a diagonal Vector3 here
-        let i_omega = self.moi * self.ang_vel;
+        let i_omega = properties.inertia_kg_m2 * self.ang_vel;
 
         let gyro_torque = self.ang_vel.cross(&i_omega);
         let slosh_lever_arm = self.nitrous_tank_offset - com_offset;
@@ -556,8 +572,7 @@ impl Rocket {
         self.debug_info.total_torque = net_torque;
 
         // Angular acceleration (alpha)
-        let moi_inv = self.moi.try_inverse().expect("MOI matrix must be invertible");
-        let alpha = moi_inv * net_torque;
+        let alpha = inertia.solve(&net_torque);
 
         // Update Angular Velocity
         self.ang_vel += alpha * dt;
@@ -600,102 +615,65 @@ impl Rocket {
             if self.velocity.z < 0.0 { // Assuming your velocity variable is named this
                 self.velocity.z = 0.0;
             }
-            return false; // Indicate that we've hit the ground
+            return Ok(false);
         }
 
-        return true; // Indicate successful step
+        Ok(true)
     }
 
     pub fn get_mass(&self) -> f64 {
-        self.get_dry_mass() + self.nitrogen_mass + self.pressurizing_nitrogen_mass + self.nitrous_mass + self.fuel_grain_mass
+        self.mass_properties.mass_kg
     }
 
     pub fn get_dry_mass(&self) -> f64 {
-        self.frame_mass + self.nitrogen_tank_empty_mass + self.nitrous_tank_empty_mass + self.tvc_module_empty_mass
+        self.assembly.mass_kg() + self.dry_engine.mass_kg()
     }
 
-    // This is expressed as a vector offset from the frame CoM
-    pub fn get_com_offset(&self, thrust_vector: Vector3<f64>) -> Vector3<f64> {
-        let total_mass = self.get_mass();
+    fn calculate_mass_properties(
+        &self,
+        gimbal_rotation: UnitQuaternion<f64>,
+        propellant: &PropellantState,
+    ) -> Result<MassProperties, MassPropertiesError> {
+        let height = self.nitrous_tank_length;
+        let liquid_height = propellant.fill_height_m;
+        if !height.is_finite() || height <= 0.0 || !(0.0..=height).contains(&liquid_height) {
+            return Err(MassPropertiesError::InvalidAssembly("invalid nitrous tank fill height"));
+        }
+        let gas_height = height - liquid_height;
+        let engine_center = self.frame_com_to_gimbal + gimbal_rotation * self.gimbal_to_tvc_com;
+        let nitrogen_inertia = self.nitrogen_inertia_at_start
+            * mass_fraction(propellant.nitrogen_kg, self.starting_nitrogen_mass);
+        let fuel_inertia = self.fuel_inertia_at_start
+            * mass_fraction(propellant.fuel_kg, self.starting_fuel_grain_mass);
 
-        let nitrogen_com = self.nitrogen_tank_offset;
+        let tank_contents = |name, mass_kg, height_m, center_z| {
+            let shape = if mass_kg == 0.0 && height_m == 0.0 {
+                Shape::PointMass
+            } else {
+                Shape::Cylinder { radius_m: self.nitrous_tank_radius, height_m }
+            };
+            let center = self.nitrous_tank_offset + Vector3::z() * center_z;
+            Component::new(name, mass_kg, shape, center)
+        };
 
-        let liquid_nitrous_tank_com_offset = Vector3::new(0.0, 0.0, (self.nitrous_level - self.nitrous_tank_length) / 2.0);
-        let pressurizing_nitrogen_tank_com_offset = Vector3::new(0.0, 0.0, (self.nitrous_tank_length - self.nitrous_level) / 2.0);
-        let nitrous_tank_mass = self.nitrous_tank_empty_mass + self.pressurizing_nitrogen_mass + self.nitrous_mass;
-        let nitrous_com = self.nitrous_tank_offset + (self.nitrous_mass / (nitrous_tank_mass)) * liquid_nitrous_tank_com_offset + (self.pressurizing_nitrogen_mass / (nitrous_tank_mass)) * pressurizing_nitrogen_tank_com_offset;
-        
-        let thrust_direction = thrust_vector.normalize();
-        let vertical = Vector3::new(0.0, 0.0, 1.0);
-        let rotation = UnitQuaternion::rotation_between(&vertical, &thrust_direction).unwrap_or_else(|| UnitQuaternion::identity());
-        let tvc_com = self.frame_com_to_gimbal + rotation * self.gimbal_to_tvc_com;
-
-
-        let combined_com = nitrogen_com * (self.nitrogen_tank_empty_mass + self.nitrogen_mass) / total_mass
-                            + nitrous_com * (nitrous_tank_mass) / total_mass
-                            + tvc_com * (self.tvc_module_empty_mass + self.fuel_grain_mass) / total_mass;
-        
-        combined_com
-    }
-
-    pub fn get_moi(&self, thrust_vector: Vector3<f64>, com_offset: Vector3<f64>) -> Matrix3<f64> {
-        let nitrogen_moi = self.transform_moi(self.weight_matrices(self.nitrogen_mass / self.starting_nitrogen_mass, self.wet_nitrogen_moi, self.dry_nitrogen_moi), self.nitrogen_tank_offset + com_offset, self.nitrogen_tank_empty_mass + self.nitrogen_mass);
-        
-        let liquid_nitrous_tank_com_offset = Vector3::new(0.0, 0.0, (self.nitrous_level - self.nitrous_tank_length) / 2.0);
-        let pressurizing_nitrogen_tank_com_offset = Vector3::new(0.0, 0.0, (self.nitrous_tank_length - self.nitrous_level) / 2.0);
-        let liquid_nitrous_moi = self.transform_moi(self.get_cylinder_moi(self.nitrous_tank_radius, self.nitrous_tank_length, self.nitrous_mass), -liquid_nitrous_tank_com_offset, self.nitrous_mass);
-        let pressurizing_nitrogen_moi = self.transform_moi(self.get_cylinder_moi(self.nitrous_tank_radius, self.nitrous_tank_length, self.pressurizing_nitrogen_mass), -pressurizing_nitrogen_tank_com_offset, self.pressurizing_nitrogen_mass);
-        let nitrous_moi = self.transform_moi(self.dry_nitrous_moi, self.nitrous_tank_offset + com_offset, self.nitrous_tank_empty_mass + self.pressurizing_nitrogen_mass + self.nitrous_mass);
-        
-        let thrust_direction = thrust_vector.normalize();
-        let vertical = Vector3::new(0.0, 0.0, 1.0);
-        let rotation = UnitQuaternion::rotation_between(&vertical, &thrust_direction).unwrap_or_else(|| UnitQuaternion::identity());
-        let rotated_dry_tvc_moi = rotation * self.gimbal_to_tvc_com;
-        let tvc_moi = self.transform_moi(self.weight_matrices(self.fuel_grain_mass / self.starting_fuel_grain_mass, self.wet_tvc_moi, self.dry_tvc_moi), com_offset + self.frame_com_to_gimbal + rotated_dry_tvc_moi, self.tvc_module_empty_mass + self.fuel_grain_mass);
-        
-        
-        let moi = self.frame_moi
-            + nitrogen_moi
-            + nitrous_moi
-            + tvc_moi;
-        
-        moi
-    }
-
-    pub fn get_cylinder_moi(&self, radius: f64, height: f64, mass: f64) -> Matrix3<f64> {
-        Matrix3::new((mass * (3.0 * radius.powi(2) + height.powi(2))) / 12.0, 0.0, 0.0,
-                    0.0, (mass * (3.0 * radius.powi(2) + height.powi(2))) / 12.0, 0.0,
-                    0.0, 0.0, 0.5 * mass * radius.powi(2))
-    }
-
-    // d is a vector from old center of rotation to new center of rotation
-    pub fn transform_moi(&self, moi: Matrix3<f64>, d: Vector3<f64>, mass: f64) -> Matrix3<f64> {
-        let y2_z2 = mass * (d.y * d.y + d.z * d.z);
-        let x2_z2 = mass * (d.x * d.x + d.z * d.z);
-        let x2_y2 = mass * (d.x * d.x + d.y * d.y);
-        let neg_xy = -mass * d.x * d.y;
-        let neg_xz = -mass * d.x * d.z;
-        let neg_yz = -mass * d.y * d.z;
-
-        Matrix3::new(
-            moi[(0, 0)] + y2_z2,
-            moi[(0, 1)] + neg_xy,
-            moi[(0, 2)] + neg_xz,
-            moi[(1, 0)] + neg_xy,
-            moi[(1, 1)] + x2_z2,
-            moi[(1, 2)] + neg_yz,
-            moi[(2, 0)] + neg_xz,
-            moi[(2, 1)] + neg_yz,
-            moi[(2, 2)] + x2_y2,
-        )
-    }
-
-    pub fn weight_matrices(&self, weight: f64, matrix1: Matrix3<f64>, matrix2: Matrix3<f64>) -> Matrix3<f64> {
-        weight * matrix1 + (1.0 - weight) * matrix2
-    }
-
-    pub fn weight_vectors(&self, weight: f64, vector1: Vector3<f64>, vector2: Vector3<f64>) -> Vector3<f64> {
-        weight * vector1 + (1.0 - weight) * vector2
+        self.assembly.mass_properties_with(&[
+            self.dry_engine.clone().with_pose(engine_center, gimbal_rotation)?,
+            Component::new(
+                "storage nitrogen",
+                propellant.nitrogen_kg,
+                Shape::Custom { inertia_kg_m2: nitrogen_inertia },
+                self.nitrogen_tank_offset,
+            )?,
+            // The liquid fills upward from the bottom. The gas occupies the space above it.
+            tank_contents("liquid nitrous", propellant.nitrous_kg, liquid_height, -gas_height / 2.0)?,
+            tank_contents("ullage nitrogen", propellant.ullage_nitrogen_kg, gas_height, liquid_height / 2.0)?,
+            Component::new(
+                "fuel grain",
+                propellant.fuel_kg,
+                Shape::Custom { inertia_kg_m2: fuel_inertia },
+                engine_center,
+            )?.with_pose(engine_center, gimbal_rotation)?,
+        ])
     }
 
     // State vector: [x, y, z, qx, qy, qz, qw, x_dot, y_dot, z_dot, wx, wy, wz]
@@ -720,10 +698,11 @@ impl Rocket {
     }
 
     pub fn get_moi_mpc(&self) -> Array2<f64> {
+        let moi = self.mass_properties.inertia_kg_m2;
         array![
-            [self.moi[(0, 0)], self.moi[(0, 1)], self.moi[(0, 2)]],
-            [self.moi[(1, 0)], self.moi[(1, 1)], self.moi[(1, 2)]],
-            [self.moi[(2, 0)], self.moi[(2, 1)], self.moi[(2, 2)]],
+            [moi[(0, 0)], moi[(0, 1)], moi[(0, 2)]],
+            [moi[(1, 0)], moi[(1, 1)], moi[(1, 2)]],
+            [moi[(2, 0)], moi[(2, 1)], moi[(2, 2)]],
         ]
     }
 
@@ -816,5 +795,138 @@ impl Rocket {
         println!("Successfully exported {} rows of telemetry to '{}'", num_records, file_path);
         
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mass_property_tests {
+    use super::*;
+
+    #[test]
+    fn default_vehicle_has_expected_mass_and_inertia() {
+        let rocket = Rocket::default();
+        assert!((rocket.get_mass() - 79.88).abs() < 1e-10);
+        assert!((rocket.get_dry_mass() - 55.88).abs() < 1e-10);
+        let properties = rocket.mass_properties;
+        assert!((properties.center_of_mass_m.z - 0.3487070605908864).abs() < 1e-10);
+        assert!((properties.inertia_kg_m2[(0, 0)] - 25.600441).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fill_height_moves_liquid_and_ullage_centers() {
+        let rocket = Rocket::default();
+        let mut propellant = PropellantState {
+            nitrogen_kg: 5.0,
+            ullage_nitrogen_kg: 1.0,
+            nitrous_kg: 8.0,
+            fuel_kg: 3.0,
+            fill_height_m: 0.25,
+        };
+        let rotation = UnitQuaternion::identity();
+        let before = rocket
+            .calculate_mass_properties(rotation, &propellant)
+            .unwrap();
+        propellant.fill_height_m = 0.5;
+        let after = rocket
+            .calculate_mass_properties(rotation, &propellant)
+            .unwrap();
+
+        // Raising the liquid level by 0.25 m moves both fluid centroids up by 0.125 m.
+        let expected_z_shift =
+            (propellant.nitrous_kg + propellant.ullage_nitrogen_kg) * 0.125 / before.mass_kg;
+        assert_eq!(after.mass_kg, before.mass_kg);
+        assert!(
+            (after.center_of_mass_m.z - before.center_of_mass_m.z - expected_z_shift).abs() < 1e-12
+        );
+        assert!((after.inertia_kg_m2[(0, 0)] - before.inertia_kg_m2[(0, 0)]).abs() > 1e-3);
+    }
+
+    #[test]
+    fn gimbal_pose_changes_mass_properties_with_zero_thrust() {
+        let mut upright = Rocket::default();
+        upright.position.z = 10.0;
+        upright.o_iso.close();
+        let mut gimballed = upright.clone();
+        let zero = Vector3::zeros();
+        assert!(upright.step(Vector4::zeros(), zero, zero, 0.01).unwrap());
+        assert!(
+            gimballed
+                .step(Vector4::new(0.2, 0.0, 0.0, 0.0), zero, zero, 0.01)
+                .unwrap()
+        );
+        assert_eq!(gimballed.thrust_vector, zero);
+        assert_eq!(gimballed.get_mass(), upright.get_mass());
+        let expected_shift = 8.76 / gimballed.get_mass()
+            * (TVC::gimbal_rotation(Vector3::new(0.2, 0.0, 0.0)) * gimballed.gimbal_to_tvc_com
+                - upright.gimbal_to_tvc_com);
+        let actual_shift =
+            gimballed.mass_properties.center_of_mass_m - upright.mass_properties.center_of_mass_m;
+        assert!((actual_shift - expected_shift).norm() < 1e-12);
+        assert!(
+            (gimballed.mass_properties.inertia_kg_m2 - upright.mass_properties.inertia_kg_m2)
+                .amax()
+                > 1e-3
+        );
+    }
+
+    #[test]
+    fn tick_uses_and_logs_properties_after_mass_flow() {
+        let mut rocket = Rocket::default();
+        rocket.position.z = 10.0;
+        rocket.system_time = 0.2;
+        let starting = rocket.mass_properties;
+        let starting_nitrous = rocket.nitrous_mass;
+        let dt = 0.01;
+        let command = Vector4::new(0.15, -0.07, 800.0, 1.0);
+        let zero = Vector3::zeros();
+        assert!(rocket.step(command, zero, zero, dt).unwrap());
+
+        let properties = rocket.mass_properties;
+        let wet_mass = rocket.get_dry_mass()
+            + rocket.nitrogen_mass
+            + rocket.nitrous_mass
+            + rocket.pressurizing_nitrogen_mass
+            + rocket.fuel_grain_mass;
+        assert!((properties.mass_kg - wet_mass).abs() < 1e-12);
+        assert!(rocket.nitrous_mass < starting_nitrous);
+        assert!((properties.inertia_kg_m2 - starting.inertia_kg_m2).amax() > 1e-3);
+        assert_eq!(rocket.debug_info.mois[0], properties.inertia_kg_m2);
+        assert_eq!(
+            rocket.debug_info.com_offsets[0],
+            properties.center_of_mass_m
+        );
+        assert_eq!(
+            rocket.debug_info.nitrogen_n2_tank_masses[0],
+            rocket.nitrogen_mass
+        );
+        let thrust_body = rocket.debug_info.thrusts[0];
+        let expected_force = thrust_body - Vector3::z() * (9.81 * wet_mass);
+        assert!((rocket.accel * wet_mass - expected_force).norm() < 1e-10);
+        let expected_thrust_torque =
+            (rocket.frame_com_to_gimbal - properties.center_of_mass_m).cross(&thrust_body);
+        assert!((rocket.debug_info.thrust_torque - expected_thrust_torque).norm() < 1e-10);
+        assert!(
+            (properties.inertia_kg_m2 * (rocket.ang_vel / dt) - rocket.debug_info.total_torque)
+                .norm()
+                < 1e-10
+        );
+    }
+
+    #[test]
+    fn invalid_mass_properties_leave_rigid_body_and_telemetry_at_last_tick() {
+        let mut rocket = Rocket::default();
+        rocket.position.z = 10.0;
+        rocket.nitrous_mass = 0.0;
+        let position = rocket.position;
+        let zero = Vector3::zeros();
+        assert!(
+            rocket
+                .step(Vector4::new(0.0, 0.0, 800.0, 0.0), zero, zero, 0.01)
+                .is_err()
+        );
+        assert_eq!(rocket.position, position);
+        assert_eq!(rocket.velocity, zero);
+        assert_eq!(rocket.system_time, 0.0);
+        assert!(rocket.debug_info.times.is_empty());
     }
 }
